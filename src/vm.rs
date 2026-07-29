@@ -65,7 +65,7 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
     fn new_without_setup(config: AxVMConfig) -> AxResult<AxVM<H, U>> {
         let vcpu_id_pcpu_sets = config.get_vcpu_affinities_pcpu_ids();
         debug!(
-            "id: {}, VCpuIdPCpuSets: {:#x?}",
+            "id: {}, VCpuIdPCpuSets: {:x?}",
             config.id(),
             vcpu_id_pcpu_sets
         );
@@ -126,29 +126,31 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
             // Handle ram region.
             match mem_region.map_type {
                 VmMemMappingType::MapIentical => {
-                    if H::alloc_memory_region_at(
+                    let reserved_from_host = H::alloc_memory_region_at(
                         HostPhysAddr::from(mem_region.gpa),
                         mem_region.size,
-                    ) {
-                        address_space.map_linear(
-                            GuestPhysAddr::from(mem_region.gpa),
-                            HostPhysAddr::from(mem_region.gpa),
-                            mem_region.size,
-                            mapping_flags,
-                        )?;
-                    } else {
-                        address_space.map_linear(
-                            GuestPhysAddr::from(mem_region.gpa),
-                            HostPhysAddr::from(mem_region.gpa),
-                            mem_region.size,
-                            mapping_flags,
-                        )?;
-                        warn!(
-                            "Failed to allocate memory region at {:#x} for VM [{}]",
+                    );
+                    if reserved_from_host {
+                        info!(
+                            "Reserved memory region [{:#x}~{:#x}] from host allocator for VM [{}]",
                             mem_region.gpa,
+                            mem_region.gpa + mem_region.size,
+                            config.id()
+                        );
+                    } else {
+                        warn!(
+                            "Memory region [{:#x}~{:#x}] for VM [{}] is outside host heap allocator, using direct static mapping",
+                            mem_region.gpa,
+                            mem_region.gpa + mem_region.size,
                             config.id()
                         );
                     }
+                    address_space.map_linear(
+                        GuestPhysAddr::from(mem_region.gpa),
+                        HostPhysAddr::from(mem_region.gpa),
+                        mem_region.size,
+                        mapping_flags,
+                    )?;
                 }
                 VmMemMappingType::MapAlloc => {
                     // Note: currently we use `map_alloc`,
@@ -216,38 +218,39 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
 
         #[cfg(target_arch = "aarch64")]
         {
-            const GICD_BASE: usize = 0xfe60_0000;
-            const GICR_BASE: [usize; 4] = [0xfe68_0000, 0xfe6a_0000, 0xfe6c_0000, 0xfe6e_0000];
-            const GITS_BASE: usize = 0xfe64_0000;
             use arm_vcpu::gic::*;
 
-            // TODO: Parse phys cpu id from vm config
-            let id = config.id() - 1;
-            let cpu_id = id * 2;
+            const GICD_BASE: usize = 0xfe60_0000;
+            const GICR_BASE_START: usize = 0xfe68_0000;
+            const DEFAULT_SIZE_PER_GICR: usize = 0x20000;
+            const GITS_BASE: usize = 0xfe64_0000;
+
+            let vcpu_id_pcpu_sets = config.get_vcpu_affinities_pcpu_ids();
+            let vcpu_count = vcpu_id_pcpu_sets.len();
+            let mut gicrs = Vec::with_capacity(vcpu_count);
+            for (i, (_vcpu_id, _pcpu_mask, phys_id)) in vcpu_id_pcpu_sets.iter().enumerate() {
+                let gicr_idx = mpidr_to_core_idx(*phys_id);
+                let gicr_base = GICR_BASE_START + gicr_idx * DEFAULT_SIZE_PER_GICR;
+                let is_last = i == vcpu_count - 1;
+                gicrs.push(GicDistributorConfig {
+                    gicr_base: gicr_base.into(),
+                    cpu_id: gicr_idx,
+                    is_last,
+                });
+            }
+            debug!("VM{} GICRS: {:#x?}", config.id(), gicrs);
+
+            let primary_phys_cpu_id = gicrs.first().map(|g| g.cpu_id).unwrap_or(0);
             let gic_config = GicDeviceConfig {
                 gicd_base: GICD_BASE.into(),
-                gicrs: vec![GicDistributorConfig {
-                    gicr_base: GICR_BASE[cpu_id].into(),
-                    cpu_id: cpu_id, // For logging purposes only.
-                },
-                GicDistributorConfig {
-                    gicr_base: GICR_BASE[cpu_id + 1].into(),
-                    cpu_id: cpu_id + 1, // For logging purposes only.
-                }],
+                gicrs,
                 assigned_spis: config
                     .pass_through_spis()
                     .iter()
                     .map(|spi| GicSpiAssignment {
                         spi: spi + 32,
-                        // rk3588 uart2 temp hack
-                        // target_cpu_phys_id: if *spi == 333 { 1 } else { cpu_id },
-                        // target_cpu_affinity: if *spi == 333 {
-                        //     (0, 0, 1, 0)
-                        // } else {
-                        //     (0, 0, cpu_id as _, 0)
-                        // },
-                        target_cpu_phys_id: cpu_id,
-                        target_cpu_affinity: (0, 0, cpu_id as _, 0),
+                        target_cpu_phys_id: primary_phys_cpu_id,
+                        target_cpu_affinity: (0, 0, primary_phys_cpu_id as _, 0),
                     })
                     .collect(),
                 gits_base: GITS_BASE.into(),
@@ -258,7 +261,7 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
             let gic_devices = get_gic_devices(gic_config);
             debug!("devices num: {}", gic_devices.len());
             for gic_device in gic_devices {
-                debug!("Adding GIC device @ {:#x}", gic_device.address_range());
+                debug!("VM{} Adding GIC device @ {:#x}", config.id(), gic_device.address_range());
                 devices.add_mmio_dev(gic_device);
             }
         }
