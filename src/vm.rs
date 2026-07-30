@@ -220,10 +220,22 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
         {
             use arm_vcpu::gic::*;
 
+            // RK3588
+            /*
             const GICD_BASE: usize = 0xfe60_0000;
             const GICR_BASE_START: usize = 0xfe68_0000;
-            const DEFAULT_SIZE_PER_GICR: usize = 0x20000;
             const GITS_BASE: usize = 0xfe64_0000;
+            */
+
+            // Qemu
+            // 在这里注册GIC寄存器设备后，则不需要再在VM配置文件中透传GIC寄存器地址了。但是,其中一个VM对GICD的配置依然会影响另外的VM中断！
+            // 另，通过在VM1 linux和VM2 arceos中，透传GICD和GICR寄存器地址，也可以实现VM1和VM2分别都响应串口中断。注意：VM2 arceos对GICD寄存器的初始化设置 (GICD.global_init()), 可能会导致VM1 Linux的串口中断失效。
+            // 因此推荐软件虚拟化 (vGICD) 隔离`GICD`，而`GICR`借助 Stage2 页表可以按CPU核进行内存页隔离，`GICC`寄存器硬件则是天然隔离。
+            const GICD_BASE: usize = 0x8000000;
+            const GICR_BASE_START: usize = 0x80a0000;
+            const GITS_BASE: usize = 0x8080000;
+
+            const DEFAULT_SIZE_PER_GICR: usize = 0x20000;
 
             let vcpu_id_pcpu_sets = config.get_vcpu_affinities_pcpu_ids();
             let vcpu_count = vcpu_id_pcpu_sets.len();
