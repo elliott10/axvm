@@ -1,8 +1,8 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use alloc::vec;
+use alloc::vec::Vec;
 // use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use memory_addr::{align_down_4k, align_up_4k};
@@ -20,7 +20,7 @@ use crate::vcpu::{AxArchVCpuImpl, AxVCpuCreateConfig};
 use crate::{AxVMHal, has_hardware_support};
 
 #[cfg(target_arch = "aarch64")]
-use crate::vcpu::{get_sysreg_device};
+use crate::vcpu::get_sysreg_device;
 
 const VM_ASPACE_BASE: usize = 0x0;
 const VM_ASPACE_SIZE: usize = 0x7fff_ffff_f000;
@@ -64,7 +64,11 @@ pub struct AxVM<H: AxVMHal, U: AxVCpuHal> {
 impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
     fn new_without_setup(config: AxVMConfig) -> AxResult<AxVM<H, U>> {
         let vcpu_id_pcpu_sets = config.get_vcpu_affinities_pcpu_ids();
-        debug!("id: {}, VCpuIdPCpuSets: {:#x?}", config.id(), vcpu_id_pcpu_sets);
+        debug!(
+            "id: {}, VCpuIdPCpuSets: {:x?}",
+            config.id(),
+            vcpu_id_pcpu_sets
+        );
         let mut vcpu_list = Vec::with_capacity(vcpu_id_pcpu_sets.len());
         for (vcpu_id, phys_cpu_set, _pcpu_id) in vcpu_id_pcpu_sets {
             #[cfg(target_arch = "aarch64")]
@@ -122,23 +126,31 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
             // Handle ram region.
             match mem_region.map_type {
                 VmMemMappingType::MapIentical => {
-                    if H::alloc_memory_region_at(
+                    let reserved_from_host = H::alloc_memory_region_at(
                         HostPhysAddr::from(mem_region.gpa),
                         mem_region.size,
-                    ) {
-                        address_space.map_linear(
-                            GuestPhysAddr::from(mem_region.gpa),
-                            HostPhysAddr::from(mem_region.gpa),
-                            mem_region.size,
-                            mapping_flags,
-                        )?;
+                    );
+                    if reserved_from_host {
+                        info!(
+                            "Reserved memory region [{:#x}~{:#x}] from host allocator for VM [{}]",
+                            mem_region.gpa,
+                            mem_region.gpa + mem_region.size,
+                            config.id()
+                        );
                     } else {
                         warn!(
-                            "Failed to allocate memory region at {:#x} for VM [{}]",
+                            "Memory region [{:#x}~{:#x}] for VM [{}] is outside host heap allocator, using direct static mapping",
                             mem_region.gpa,
+                            mem_region.gpa + mem_region.size,
                             config.id()
                         );
                     }
+                    address_space.map_linear(
+                        GuestPhysAddr::from(mem_region.gpa),
+                        HostPhysAddr::from(mem_region.gpa),
+                        mem_region.size,
+                        mapping_flags,
+                    )?;
                 }
                 VmMemMappingType::MapAlloc => {
                     // Note: currently we use `map_alloc`,
@@ -156,7 +168,7 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
 
         let mut pt_dev_region = Vec::new();
         for pt_device in config.pass_through_devices() {
-            info!(
+            trace!(
                 "PT dev {:?} region: [{:#x}~{:#x}] -> [{:#x}~{:#x}]",
                 pt_device.name,
                 pt_device.base_gpa,
@@ -207,49 +219,62 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
         #[cfg(target_arch = "aarch64")]
         {
             use arm_vcpu::gic::*;
-            let qemu_configs_linux0 = GicDeviceConfig {
-                gicd_base: 0x0800_0000.into(),
-                gicrs: vec![GicDistributorConfig {
-                    gicr_base: 0x080a_0000.into(),
-                    cpu_id: 0, // For logging purposes only.
-                }],
-                assigned_spis: vec![
-                    GicSpiAssignment {
-                        spi: 0x28,
-                        target_cpu_phys_id: 0,
-                        target_cpu_affinity: (0, 0, 0, 0),
-                    },
-                ],
-                gits_base: 0x0808_0000.into(),
-                gits_phys_base: 0x0808_0000.into(),
+
+            // RK3588
+            /*
+            const GICD_BASE: usize = 0xfe60_0000;
+            const GICR_BASE_START: usize = 0xfe68_0000;
+            const GITS_BASE: usize = 0xfe64_0000;
+            */
+
+            // Qemu
+            // 在这里注册GIC寄存器设备后，则不需要再在VM配置文件中透传GIC寄存器地址了。但是,其中一个VM对GICD的配置依然会影响另外的VM中断！
+            // 另，通过在VM1 linux和VM2 arceos中，透传GICD和GICR寄存器地址，也可以实现VM1和VM2分别都响应串口中断。注意：VM2 arceos对GICD寄存器的初始化设置 (GICD.global_init()), 可能会导致VM1 Linux的串口中断失效。
+            // 因此推荐软件虚拟化 (vGICD) 隔离`GICD`，而`GICR`借助 Stage2 页表可以按CPU核进行内存页隔离，`GICC`寄存器硬件则是天然隔离。
+            const GICD_BASE: usize = 0x8000000;
+            const GICR_BASE_START: usize = 0x80a0000;
+            const GITS_BASE: usize = 0x8080000;
+
+            const DEFAULT_SIZE_PER_GICR: usize = 0x20000;
+
+            let vcpu_id_pcpu_sets = config.get_vcpu_affinities_pcpu_ids();
+            let vcpu_count = vcpu_id_pcpu_sets.len();
+            let mut gicrs = Vec::with_capacity(vcpu_count);
+            for (i, (_vcpu_id, _pcpu_mask, phys_id)) in vcpu_id_pcpu_sets.iter().enumerate() {
+                let gicr_idx = mpidr_to_core_idx(*phys_id);
+                let gicr_base = GICR_BASE_START + gicr_idx * DEFAULT_SIZE_PER_GICR;
+                let is_last = i == vcpu_count - 1;
+                gicrs.push(GicDistributorConfig {
+                    gicr_base: gicr_base.into(),
+                    cpu_id: gicr_idx,
+                    is_last,
+                });
+            }
+            debug!("VM{} GICRS: {:#x?}", config.id(), gicrs);
+
+            let primary_phys_cpu_id = gicrs.first().map(|g| g.cpu_id).unwrap_or(0);
+            let gic_config = GicDeviceConfig {
+                gicd_base: GICD_BASE.into(),
+                gicrs,
+                assigned_spis: config
+                    .pass_through_spis()
+                    .iter()
+                    .map(|spi| GicSpiAssignment {
+                        spi: spi + 32,
+                        target_cpu_phys_id: primary_phys_cpu_id,
+                        target_cpu_affinity: (0, 0, primary_phys_cpu_id as _, 0),
+                    })
+                    .collect(),
+                gits_base: GITS_BASE.into(),
+                gits_phys_base: GITS_BASE.into(),
                 is_root_vm: false,
             };
 
-            let qemu_configs_linux1 = GicDeviceConfig {
-                gicd_base: 0x0800_0000.into(),
-                gicrs: vec![GicDistributorConfig {
-                    gicr_base: 0x080c_0000.into(),
-                    cpu_id: 1, // For logging purposes only.
-                }],
-                assigned_spis: vec![
-                    GicSpiAssignment {
-                        spi: 0x2a,
-                        target_cpu_phys_id: 1,
-                        target_cpu_affinity: (0, 0, 0, 1),
-                    },
-                ],
-                gits_base: 0x0808_0000.into(),
-                gits_phys_base: 0x0808_0000.into(),
-                is_root_vm: false,
-            };
-
-            for gic in get_gic_devices(if config.id() == 1 {
-                qemu_configs_linux0
-            } else {
-                qemu_configs_linux1
-            }) {
-                debug!("Adding GIC device @ {:#x}", gic.address_range());
-                devices.add_mmio_dev(gic);
+            let gic_devices = get_gic_devices(gic_config);
+            debug!("devices num: {}", gic_devices.len());
+            for gic_device in gic_devices {
+                debug!("VM{} Adding GIC device @ {:#x}", config.id(), gic_device.address_range());
+                devices.add_mmio_dev(gic_device);
             }
         }
 
