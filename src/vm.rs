@@ -221,6 +221,8 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
             use arm_vcpu::gic::*;
 
             // RK3588
+            // RK3588的Linux初始化GICR寄存器，若没有遇到 末尾的那个GICR置位`GICR_TYPER_LAST`，即使在DTS中对不同VM的GICR地址空间长度进行了隔离，也还会越界访问其他VM的GICR地址空间造成panic!。
+            // 故需要在arm_vgic的对每个每个VM的最后一个GICR置位`GICR_TYPER_LAST`.
             /*
             const GICD_BASE: usize = 0xfe60_0000;
             const GICR_BASE_START: usize = 0xfe68_0000;
@@ -228,8 +230,9 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
             */
 
             // Qemu
-            // 在这里注册GIC寄存器设备后，则不需要再在VM配置文件中透传GIC寄存器地址了。但是,其中一个VM对GICD的配置依然会影响另外的VM中断！
+            // 在这里注册GIC寄存器设备后，则不需要再在VM配置文件中passthrough_devices透传GIC寄存器地址。但是,其中一个VM对GICD的配置依然会影响另外的VM中断！
             // 另，通过在VM1 linux和VM2 arceos中，透传GICD和GICR寄存器地址，也可以实现VM1和VM2分别都响应串口中断。注意：VM2 arceos对GICD寄存器的初始化设置 (GICD.global_init()), 可能会导致VM1 Linux的串口中断失效。
+            // VM访问passthrough_devices出错时会调用handle_mmio_read/write;
             // 因此推荐软件虚拟化 (vGICD) 隔离`GICD`，而`GICR`借助 Stage2 页表可以按CPU核进行内存页隔离，`GICC`寄存器硬件则是天然隔离。
             const GICD_BASE: usize = 0x8000000;
             const GICR_BASE_START: usize = 0x80a0000;
