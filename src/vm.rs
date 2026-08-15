@@ -60,6 +60,11 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
     pub fn new(config: AxVMConfig) -> AxResult<AxVMRef<H, U>> {
         let result = Arc::new({
             let vcpu_id_pcpu_sets = config.get_vcpu_affinities_pcpu_ids();
+            info!(
+                "VM id: {}, VCpuIdPCpuSets: {:x?}",
+                config.id(),
+                vcpu_id_pcpu_sets
+            );
 
             // Create VCpus.
             let mut vcpu_list = Vec::with_capacity(vcpu_id_pcpu_sets.len());
