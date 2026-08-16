@@ -181,6 +181,7 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
                 align_down_4k(pt_device.base_gpa),
                 align_up_4k(pt_device.length),
             ));
+            // 定义的所有 Pass through 设备，只根据GPA做一一映射
         }
 
         pt_dev_region.sort_by_key(|(gpa, _)| *gpa);
@@ -256,6 +257,10 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
             debug!("VM{} GICRS: {:#x?}", config.id(), gicrs);
 
             let primary_phys_cpu_id = gicrs.first().map(|g| g.cpu_id).unwrap_or(0);
+            // RK3588
+            // let target_cpu_affinity = (0, 0, primary_phys_cpu_id as _, 0);
+            // Qemu
+            let target_cpu_affinity = (0, 0, 0, primary_phys_cpu_id as _);
             let gic_config = GicDeviceConfig {
                 gicd_base: GICD_BASE.into(),
                 gicrs,
@@ -265,7 +270,7 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
                     .map(|spi| GicSpiAssignment {
                         spi: spi + 32,
                         target_cpu_phys_id: primary_phys_cpu_id,
-                        target_cpu_affinity: (0, 0, primary_phys_cpu_id as _, 0),
+                        target_cpu_affinity,
                     })
                     .collect(),
                 gits_base: GITS_BASE.into(),
@@ -395,6 +400,7 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
         image_load_gpa: GuestPhysAddr,
         image_size: usize,
     ) -> AxResult<Vec<&'static mut [u8]>> {
+        debug!("Get VM image load region, size={}, gpa={:#x}", image_size, image_load_gpa);
         let addr_space = self.inner_mut.address_space.lock();
         let image_load_hva = addr_space
             .translated_byte_buffer(image_load_gpa, image_size)
