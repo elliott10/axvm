@@ -181,4 +181,20 @@ impl AxVMConfig {
     pub fn pass_through_spis(&self) -> &Vec<u32> {
         &self.spi_list
     }
+
+    /// Returns whether the given SPI, in GIC INTID form (i.e. DTB SPI number
+    /// plus 32), is assigned to this VM. An SPI is assigned if it was either
+    /// collected from the VM device tree, or declared through the `Alloc-Irq`
+    /// field of a passthrough device configuration.
+    pub fn is_spi_assigned(&self, intid: usize) -> bool {
+        if intid < 32 {
+            return false;
+        }
+        let spi = intid - 32;
+        self.spi_list.iter().any(|&s| s as usize == spi)
+            || self
+                .pass_through_devices
+                .iter()
+                .any(|dev| dev.irq_id != 0 && dev.irq_id == spi)
+    }
 }

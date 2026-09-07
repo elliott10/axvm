@@ -264,15 +264,33 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
             let gic_config = GicDeviceConfig {
                 gicd_base: GICD_BASE.into(),
                 gicrs,
-                assigned_spis: config
-                    .pass_through_spis()
-                    .iter()
-                    .map(|spi| GicSpiAssignment {
-                        spi: spi + 32,
-                        target_cpu_phys_id: primary_phys_cpu_id,
-                        target_cpu_affinity,
-                    })
-                    .collect(),
+                assigned_spis: {
+                    // SPIs assigned to the vGICD, in DTB SPI numbering:
+                    // collected from the VM device tree (`pass_through_spis`)
+                    // + plus the ones declared by the `Alloc-Irq` field of
+                    // passthrough device configs toml file.
+                    let mut assigned: Vec<GicSpiAssignment> = config
+                        .pass_through_spis()
+                        .iter()
+                        .map(|spi| GicSpiAssignment {
+                            spi: spi + 32,
+                            target_cpu_phys_id: primary_phys_cpu_id,
+                            target_cpu_affinity,
+                        })
+                        .collect();
+                    for dev in config.pass_through_devices() {
+                        if dev.irq_id != 0
+                            && !assigned.iter().any(|a| a.spi == dev.irq_id as u32 + 32)
+                        {
+                            assigned.push(GicSpiAssignment {
+                                spi: dev.irq_id as u32 + 32,
+                                target_cpu_phys_id: primary_phys_cpu_id,
+                                target_cpu_affinity,
+                            });
+                        }
+                    }
+                    assigned
+                },
                 gits_base: GITS_BASE.into(),
                 gits_phys_base: GITS_BASE.into(),
                 is_root_vm: false,
