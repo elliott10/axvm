@@ -244,17 +244,18 @@ impl<H: AxVMHal, U: AxVCpuHal> AxVM<H, U> {
             let vcpu_id_pcpu_sets = config.get_vcpu_affinities_pcpu_ids();
             let vcpu_count = vcpu_id_pcpu_sets.len();
             let mut gicrs = Vec::with_capacity(vcpu_count);
-            for (i, (_vcpu_id, _pcpu_mask, phys_id)) in vcpu_id_pcpu_sets.iter().enumerate() {
+            for (i, (_vcpu_id, pcpu_mask, phys_id)) in vcpu_id_pcpu_sets.iter().enumerate() {
                 let gicr_idx = mpidr_to_core_idx(*phys_id);
                 let gicr_base = GICR_BASE_START + gicr_idx * DEFAULT_SIZE_PER_GICR;
                 let is_last = i == vcpu_count - 1;
                 gicrs.push(GicDistributorConfig {
                     gicr_base: gicr_base.into(),
                     cpu_id: gicr_idx,
+                    pcpu_mask: *pcpu_mask,
                     is_last,
                 });
             }
-            debug!("VM{} GICRS: {:#x?}", config.id(), gicrs);
+            debug!("VM{} GICRS: {:x?}", config.id(), gicrs);
 
             let primary_phys_cpu_id = gicrs.first().map(|g| g.cpu_id).unwrap_or(0);
             // RK3588
